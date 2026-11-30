@@ -25,6 +25,9 @@ now has `scheme: washhouse` with its own id as `primary`, in place of
 `telemetry: false`, and a `hot_water_system` device stands for the system as
 a whole. The probes are unchanged: still `tanktemp` devices, `part_of` their
 cylinder. tanktemp publishes nothing at the cylinder level and needs no change.
+The asset fields below (manufacturer, model, installed, the `cylinder` block)
+are still not relayed: statehouse decodes them, but `/state/devices` has no
+field for them.
 
 These were the steps before the tanktemp adapter was switched on, in this
 order, and all are done:
