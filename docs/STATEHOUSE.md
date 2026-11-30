@@ -17,13 +17,17 @@ greenhouse charts all ten, with history from 2026-11-11. The contract was
 reviewed with its owner, and its changes since are listed in WIRE.md's
 Changes section.
 
-statehouse doesn't show the cylinders themselves yet: a `telemetry: false`
-entry never enters its store, so the asset relay below (manufacturer, model,
-the `cylinder` block) isn't visible. That's deliberate for now; the owner has
-a separate plan for the cylinders.
+Since 2026-11-30 statehouse shows the cylinders themselves too, but not from
+tanktemp. washhouse (sweeney/washhouse), which builds on tanktemp's readings
+and the water meter, publishes each cylinder's estimates, and statehouse's
+washhouse adapter feeds them in (sweeney/statehouse#97). Each cylinder entry
+now has `scheme: washhouse` with its own id as `primary`, in place of
+`telemetry: false`, and a `hot_water_system` device stands for the system as
+a whole. The probes are unchanged: still `tanktemp` devices, `part_of` their
+cylinder. tanktemp publishes nothing at the cylinder level and needs no change.
 
-These were the steps before the adapter was switched on, in this order, and
-all are done:
+These were the steps before the tanktemp adapter was switched on, in this
+order, and all are done:
 
 1. statehouse moves to `github.com/sweeney/common/devices` **v0.2.0**
    (tagged; statehouse pinned v0.1.0 when this was written), which decodes
@@ -94,7 +98,8 @@ probe, as for the fridge probes). The example is made up:
   "hot-water-cylinder": {
     "class": "hot_water_cylinder",
     "display_name": "Hot water cylinder",
-    "telemetry": false,
+    "scheme": "washhouse",
+    "primary": "hot-water-cylinder",
     "room": "first.cupboard",
     "floor": "first",
     "manufacturer": "Example Co",
@@ -130,9 +135,11 @@ probe, as for the fridge probes). The example is made up:
   probe's `height_mm` (and `order`), so a consumer can model the cylinder
   from the wire; a copy in `devices_<site>` could drift from tanktemp's
   config. The cylinder's own `cylinder.height_mm` is its external height.
-- **The cylinder entry has `telemetry: false`:** it sends nothing itself.
-  statehouse should leave such entries out of anything about liveness or
-  readings ("never heard from", online counts) once it reads the key.
+- **The cylinder entry belongs to washhouse,** not tanktemp: `scheme:
+  washhouse`, `primary` the cylinder's id. Until 2026-11-30 it had
+  `telemetry: false`, because nothing published for it, and statehouse left
+  it out of liveness and readings. A cylinder without a washhouse would go
+  back to `telemetry: false`.
 
 ## Mapping a state message
 
