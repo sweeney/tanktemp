@@ -26,6 +26,11 @@ SUDOERS="${DEPLOY_SUDOERS:-/etc/sudoers.d/tanktemp}"
 # rules name each command by the full path found here, on the Pi.
 SUDO_PATH="${DEPLOY_SUDO_PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
 SUDO_CMDS="systemctl journalctl cat install cmp" # the commands sudo_rules names
+# setup-pi.sh: the journald drop-in that keeps the journal across reboots,
+# and where journald keeps it then (#17).
+JOURNALD_CONF="${DEPLOY_JOURNALD_CONF:-/etc/systemd/journald.conf.d/tanktemp.conf}"
+JOURNAL_DIR="${DEPLOY_JOURNAL_DIR:-/var/log/journal}"
+JOURNALD_STAGE=".$SERVICE-journald.conf.incoming" # in the deploy user's home: the drop-in on its way
 BOOT_CONFIG="${DEPLOY_BOOT_CONFIG:-/boot/firmware/config.txt}"
 W1_DEVICES="${DEPLOY_W1_DEVICES:-/sys/bus/w1/devices}"
 VERIFY_TIMEOUT="${DEPLOY_VERIFY_TIMEOUT:-60}"

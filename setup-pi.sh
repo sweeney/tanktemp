@@ -34,6 +34,21 @@
 #      its staged copy (~/.tanktemp-config.yaml.incoming). Checked with visudo
 #      -c before it goes in, never installed if that fails. One that differs
 #      is shown as a diff and replaced (asking first).
+#   J. The journal, kept across reboots (with full sudo; #17; next, so that a
+#      reboot for step 0 and the first start are kept): the drop-in
+#      /etc/systemd/journald.conf.d/tanktemp.conf, root:root 0644, with
+#      [Journal] Storage=persistent, SystemMaxUse=64M and MaxRetentionSec=1month
+#      (small, to spare the SD card). Drop-ins are read in filename order
+#      across /etc and /usr/lib, so it overrides a distro's numbered ones
+#      (Storage=volatile, say). One that differs is shown as a diff and
+#      replaced (asking first). Then /var/log/journal is made (mkdir -p, then
+#      systemd-tmpfiles --create --prefix for the distro's owner, mode and
+#      ACLs), systemd-journald restarted (it reads its config only when it
+#      starts; services' log streams survive it) and journalctl --flush moves
+#      this boot's journal from /run to disk. A drop-in that is right, with
+#      nothing in /var/log/journal, has not been read yet: journald is
+#      restarted, and nothing else done. A reboot would do as well as the
+#      restart, but this never reboots for it.
 #   0. 1-Wire (with full sudo): /boot/firmware/config.txt needs a
 #      dtoverlay=w1-gpio,gpiopin=N line for each bus the config declares
 #      (onewire.buses, read with tanktemp -print-w1-gpios; #10), as a set:
@@ -189,6 +204,8 @@ $(perms "$CONFIG_PATH")
 [ -e $SUDOERS ] && echo yes || echo no
 getent group gpio >/dev/null 2>&1 && echo gpio-yes || echo gpio-no
 for c in $SUDO_CMDS; do p=\$(PATH=$SUDO_PATH command -v \$c) || p=MISSING; printf '%s=%s ' \$c \"\$p\"; done; echo
+[ -f $JOURNALD_CONF ] && echo yes || echo no
+if [ -d $JOURNAL_DIR ]; then [ -n \"\$(ls -A $JOURNAL_DIR)\" ] && echo used || echo empty; else echo MISSING; fi
 printf w1:; if [ -r $BOOT_CONFIG ]; then awk '$W1_ODD' $BOOT_CONFIG; else echo; fi") || refuse "cannot ssh to $REMOTE"
 {
     read -r remote_arch
@@ -216,6 +233,8 @@ printf w1:; if [ -r $BOOT_CONFIG ]; then awk '$W1_ODD' $BOOT_CONFIG; else echo; 
     read -r have_sudoers
     read -r gpio_group
     read -r sudo_paths
+    read -r have_journald
+    read -r journal_dir
     read -r w1_odd
 } <<<"$facts"
 w1_odd="${w1_odd#w1:}" # never an empty last line, which read would take as the end
@@ -401,6 +420,41 @@ if [ "$SUDO_MODE" = full ]; then
     fi
 fi
 
+# The journal, kept across reboots (#17): the drop-in made here, compared with
+# the Pi's (0644, readable without sudo), and journald writing to JOURNAL_DIR,
+# which it does once it has read a drop-in with Storage=persistent. A drop-in
+# that is right with nothing in JOURNAL_DIR is one journald has not read
+# yet (a run stopped before the restart): it needs only the restart.
+journald_drop_in() {
+    cat <<EOF
+# Managed by $SERVICE's setup-pi.sh: do not edit, the next run replaces it.
+# Keep the journal across reboots, capped to spare the SD card.
+[Journal]
+Storage=persistent
+SystemMaxUse=64M
+MaxRetentionSec=1month
+EOF
+}
+journald_drop_in >"$TMP/journald.conf"
+JOURNALD_CHANGE=0 JOURNALD_RESTART=0 # change: 1 install, 2 replace
+if [ "$have_journald" = yes ]; then
+    r "cat $JOURNALD_CONF" >"$TMP/pi-journald.conf" || refuse "cannot read $JOURNALD_CONF on $REMOTE"
+    if cmp -s "$TMP/pi-journald.conf" "$TMP/journald.conf"; then
+        info "$JOURNALD_CONF on $REMOTE is as it should be"
+    else
+        JOURNALD_CHANGE=2
+        info "$JOURNALD_CONF on $REMOTE differs from what setup makes:"
+        diff -u -L "$REMOTE:$JOURNALD_CONF" -L "setup-pi.sh's" "$TMP/pi-journald.conf" "$TMP/journald.conf" | sed 's/^/        /' || true
+    fi
+else
+    JOURNALD_CHANGE=1
+    info "the journal on $REMOTE is not kept across reboots: there is no $JOURNALD_CONF"
+fi
+if [ $JOURNALD_CHANGE -ne 0 ] || [ "$journal_dir" != used ]; then
+    JOURNALD_RESTART=1
+    [ $JOURNALD_CHANGE -ne 0 ] || info "journald has not picked up $JOURNALD_CONF: $JOURNAL_DIR is $([ "$journal_dir" = MISSING ] && echo missing || echo empty)"
+fi
+
 # Who may read what: the config and its password_file, root:SVC_USER 0640.
 SECRET_PERMS="root:$SVC_USER 640"
 fix_perms=() # paths to chown root:SVC_USER and chmod 0640
@@ -424,6 +478,12 @@ fi
 todo=()
 if [ $SUDOERS_CHANGE -ne 0 ]; then
     todo+=("$([ $SUDOERS_CHANGE -eq 1 ] && echo install || echo replace) $SUDOERS: sudo rules for $deploy_user scoped to what ./deploy.sh and config changes run, with no password (checked with visudo first)")
+fi
+JOURNALD_RESTART_TODO="create $JOURNAL_DIR, restart systemd-journald to read $JOURNALD_CONF, and flush this boot's journal to disk"
+if [ $JOURNALD_CHANGE -ne 0 ]; then
+    todo+=("$([ $JOURNALD_CHANGE -eq 1 ] && echo install || echo replace) $JOURNALD_CONF, to keep the journal across reboots (Storage=persistent, SystemMaxUse=64M, MaxRetentionSec=1month); then $JOURNALD_RESTART_TODO")
+elif [ $JOURNALD_RESTART -eq 1 ]; then
+    todo+=("$JOURNALD_RESTART_TODO")
 fi
 W1_LINES=""
 for p in ${W1_ADD[@]+"${W1_ADD[@]}"}; do W1_LINES="$W1_LINES${W1_LINES:+; }dtoverlay=w1-gpio,gpiopin=$p"; done
@@ -544,6 +604,31 @@ $visudo_out"
     r "sudo mv -f $sudoers_tmp $SUDOERS" || stopped "moving $SUDOERS into place failed"
     CHANGED=1
     info "$SUDOERS installed: ./deploy.sh and config changes need no password from here"
+fi
+
+# The journal next, so that what follows (a reboot for 1-Wire, the first
+# start) is kept. journald reads its config only when it starts, so it is
+# restarted; services' log streams survive that (journald keeps them in
+# systemd's fd store). The restart opens a journal in JOURNAL_DIR, and
+# journalctl --flush moves this boot's, so far in /run, into it.
+if [ $JOURNALD_RESTART -eq 1 ]; then
+    if [ $JOURNALD_CHANGE -ne 0 ]; then
+        confirm "$([ $JOURNALD_CHANGE -eq 1 ] && echo Install || echo Replace) $JOURNALD_CONF on $REMOTE and restart systemd-journald, as above?"
+        say "installing $JOURNALD_CONF"
+        rsync -e "ssh ${SSHOPTS[*]}" "$TMP/journald.conf" "$REMOTE:$JOURNALD_STAGE" || stopped "uploading $JOURNALD_CONF failed"
+        r "sudo install -d -m 0755 $(dirname "$JOURNALD_CONF") && sudo install -m 0644 -o root -g root ~/$JOURNALD_STAGE $JOURNALD_CONF; rc=\$?; rm -f ~/$JOURNALD_STAGE; exit \$rc" ||
+            stopped "installing $JOURNALD_CONF failed"
+        CHANGED=1
+    else
+        confirm "Restart systemd-journald on $REMOTE, so it reads $JOURNALD_CONF?"
+    fi
+    say "restarting systemd-journald"
+    # systemd-tmpfiles gives JOURNAL_DIR the distro's owner, mode and ACLs.
+    r "sudo mkdir -p $JOURNAL_DIR && sudo systemd-tmpfiles --create --prefix $JOURNAL_DIR" || stopped "creating $JOURNAL_DIR failed"
+    CHANGED=1
+    r "sudo systemctl restart systemd-journald" || stopped "restarting systemd-journald failed: sudo systemctl status systemd-journald on $REMOTE says why"
+    r "sudo journalctl --flush" || stopped "journalctl --flush failed"
+    info "the journal is kept in $JOURNAL_DIR from here"
 fi
 
 # 1-Wire: the overlay lines appended (the file as it was kept once), then a
