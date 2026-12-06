@@ -299,6 +299,18 @@ for a in "$@"; do
 done
 cmd="${args[0]}" unit="${args[${#args[@]}-1]}"
 unit="${unit%.service}"
+# systemd-journald: a restart reads the drop-in (DEPLOY_JOURNALD_CONF), and
+# with Storage=persistent and DEPLOY_JOURNAL_DIR there, starts a journal in
+# it (FAKE_JOURNALD_FAIL=1: the restart fails).
+if [ "$unit" = systemd-journald ]; then
+    if [ "$cmd" = restart ]; then
+        [ "${FAKE_JOURNALD_FAIL:-0}" != 1 ] || { echo "Job for systemd-journald.service failed." >&2; exit 1; }
+        if grep -qx 'Storage=persistent' "$DEPLOY_JOURNALD_CONF" 2>/dev/null && [ -d "$DEPLOY_JOURNAL_DIR" ]; then
+            mkdir -p "$DEPLOY_JOURNAL_DIR/0123456789abcdef0123456789abcdef"
+        fi
+    fi
+    exit 0
+fi
 down() { echo DOWN >"$FAKE_STATE/running"; echo "$1" >&2; exit 1; }
 start() {
     [ -f "$FAKE_STATE/loaded_unit" ] || { echo "Unit tanktemp.service not found." >&2; exit 5; }
@@ -378,6 +390,7 @@ cat >"$RSTUBS/journalctl" <<'EOF'
 #!/usr/bin/env bash
 # Lines in $FAKE_STATE/journal are "<invocation> <message>".
 [ "${FAKE_JOURNAL_BROKEN:-0}" = 1 ] && { echo "journal is corrupt" >&2; exit 1; }
+[ "$*" != --flush ] || { echo "journalctl --flush" >>"$FAKE_STATE/log"; exit 0; }
 want=""
 for a in "$@"; do case "$a" in _SYSTEMD_INVOCATION_ID=*) want="${a#*=}" ;; esac; done
 while read -r inv msg; do
@@ -517,6 +530,15 @@ n=$(grep -c '^[[:space:]]*dtoverlay=w1-gpio' "$DEPLOY_BOOT_CONFIG") || true
 for ((i = 1; i <= n; i++)); do mkdir -p "$DEPLOY_W1_DEVICES/w1_bus_master$i"; done
 EOF
 
+# systemd-tmpfiles --create --prefix DIR: as root, applies the distro's
+# rules for DIR (here: logged, and DIR must be there).
+cat >"$RSTUBS/systemd-tmpfiles" <<'EOF'
+#!/usr/bin/env bash
+echo "systemd-tmpfiles $*" >>"$FAKE_STATE/log"
+[ "${FAKE_AS_ROOT:-0}" = 1 ] || { echo "systemd-tmpfiles: Permission denied" >&2; exit 1; }
+[ -d "${*: -1}" ] || { echo "systemd-tmpfiles: ${*: -1}: no such directory" >&2; exit 1; }
+EOF
+
 cat >"$RSTUBS/uname" <<'EOF'
 #!/usr/bin/env bash
 echo "${FAKE_ARCH:-aarch64}"
@@ -586,16 +608,31 @@ $ME ALL=(root) NOPASSWD: $CMP -s $FAKE_HOME/.tanktemp-config.yaml.incoming $CFG
 EOF
 }
 
+# expected_journald: the journald drop-in setup-pi.sh should install, written
+# out by hand.
+expected_journald() {
+    cat <<'EOF'
+# Managed by tanktemp's setup-pi.sh: do not edit, the next run replaces it.
+# Keep the journal across reboots, capped to spare the SD card.
+[Journal]
+Storage=persistent
+SystemMaxUse=64M
+MaxRetentionSec=1month
+EOF
+}
+
 # fresh: a fake Pi set up and running $CUR healthily as the tanktemp user
 # from /opt/tanktemp (here $CASE/opt/tanktemp, owned by the deploy user),
-# with its config root:tanktemp 0640, templog off, and a clean, pushed
+# with its config root:tanktemp 0640, a persistent journal, templog off,
+# and a clean, pushed
 # checkout whose deploy/host names the Pi.
 fresh() {
     rm -rf "$CASE"
-    mkdir -p "$CASE"/{home,opt/tanktemp,state,bin,etc/tanktemp,etc/sudoers.d,boot,w1/w1_bus_master1,w1/w1_bus_master2}
+    mkdir -p "$CASE"/{home,opt/tanktemp,state,bin,etc/tanktemp,etc/sudoers.d,etc/journald.conf.d,var/log/journal/0123456789abcdef0123456789abcdef,boot,w1/w1_bus_master1,w1/w1_bus_master2}
     FAKE_HOME="$CASE/home" FAKE_STATE="$CASE/state"
     PI="$CASE/opt/tanktemp" OLDPI="$FAKE_HOME/tanktemp"
     CFG="$CASE/etc/tanktemp/config.yaml" SUDOERS_F="$CASE/etc/sudoers.d/tanktemp"
+    JOURNALD_F="$CASE/etc/journald.conf.d/tanktemp.conf" JDIR="$CASE/var/log/journal"
     local b n=1
     for b in "$OLD1" "$OLD2" "$CUR"; do
         ln "$TPL/$b" "$PI/$b"
@@ -612,6 +649,9 @@ fresh() {
     expected_sudoers >"$SUDOERS_F"
     chmod 0440 "$SUDOERS_F"
     echo "$SUDOERS_F root:root" >>"$FAKE_STATE/owners"
+    expected_journald >"$JOURNALD_F"
+    chmod 0644 "$JOURNALD_F"
+    echo "$JOURNALD_F root:root" >>"$FAKE_STATE/owners"
     echo tanktemp >"$FAKE_STATE/user.tanktemp"
     cp "$HERE/tanktemp.service" "$FAKE_STATE/loaded_unit"
     echo tanktemp >"$FAKE_STATE/running_user"
@@ -678,10 +718,11 @@ old_layout() {
     echo "$OLDPI/$CUR" >"$FAKE_STATE/running_path"
 }
 
-# bare: a Pi with 1-Wire set up and templog running, nothing of tanktemp.
+# bare: a Pi with 1-Wire set up and templog running, nothing of tanktemp,
+# and the journal in memory only (no drop-in, no /var/log/journal).
 bare() {
     fresh
-    rm -rf "$CASE/opt" "$CASE/bin/tanktemp" "$CASE/etc/tanktemp.service" "$CASE/etc/tanktemp" "$SUDOERS_F"
+    rm -rf "$CASE/opt" "$CASE/bin/tanktemp" "$CASE/etc/tanktemp.service" "$CASE/etc/tanktemp" "$SUDOERS_F" "$JOURNALD_F" "$JDIR"
     rm -f "$FAKE_STATE/user.tanktemp" "$FAKE_STATE/loaded_unit" "$FAKE_STATE/running_user"
     : >"$FAKE_STATE/owners"
     echo DOWN >"$FAKE_STATE/running"
@@ -706,7 +747,8 @@ run() {
         DEPLOY_PI_DIR="$PI" DEPLOY_BIN_LINK="$CASE/bin/tanktemp" DEPLOY_UNIT_LINK="$CASE/etc/tanktemp.service" \
         DEPLOY_CONFIG_PATH="$CASE/etc/tanktemp/config.yaml" DEPLOY_BOOT_CONFIG="$CASE/boot/config.txt" \
         DEPLOY_W1_DEVICES="$CASE/w1" DEPLOY_HTTP_HOST=pi.test DEPLOY_VERIFY_TIMEOUT=2 DEPLOY_SETTLE=0 \
-        DEPLOY_POLL=0.1 DEPLOY_REBOOT_TIMEOUT=3 DEPLOY_BROKER_TIMEOUT=1 DEPLOY_SUDOERS="$SUDOERS_F" DEPLOY_SUDO_PATH="$SPATH" ${envs[@]+"${envs[@]}"} \
+        DEPLOY_POLL=0.1 DEPLOY_REBOOT_TIMEOUT=3 DEPLOY_BROKER_TIMEOUT=1 DEPLOY_SUDOERS="$SUDOERS_F" DEPLOY_SUDO_PATH="$SPATH" \
+        DEPLOY_JOURNALD_CONF="$JOURNALD_F" DEPLOY_JOURNAL_DIR="$JDIR" ${envs[@]+"${envs[@]}"} \
         bash "$REPO/$script" "$@" 2>&1 <<<"$INPUT") && RC=0 || RC=$?
 }
 deploy() { run deploy.sh "$@"; }
@@ -715,7 +757,8 @@ setup() { run setup-pi.sh "$@"; }
 # count GLOB: how many entries in the fake Pi's /opt/tanktemp match.
 count() { find "$PI" -mindepth 1 -maxdepth 1 -name "$1" | wc -l | tr -d ' '; }
 link() { readlink "$PI/tanktemp-bin"; }
-restarts() { grep -c 'systemctl restart' "$FAKE_STATE/log" || true; }
+restarts() { grep -c 'systemctl restart tanktemp' "$FAKE_STATE/log" || true; }
+journald_restarts() { grep -c 'systemctl restart systemd-journald' "$FAKE_STATE/log" || true; }
 reloads() { grep -c 'systemctl daemon-reload' "$FAKE_STATE/log" || true; }
 logged() { grep -qE -- "$1" "$FAKE_STATE/log"; }
 running() { cat "$FAKE_STATE/running"; }
@@ -723,7 +766,7 @@ unit_is() { cmp -s "$PI/tanktemp.service" "$1"; }
 pi_link() { readlink "$1" || echo MISSING; }
 # snapshot: everything on the fake Pi that a read-only run must not change.
 snapshot() {
-    (cd "$CASE" && find home etc bin boot w1 opt -print 2>/dev/null | sort | while read -r f; do
+    (cd "$CASE" && find home etc var bin boot w1 opt -print 2>/dev/null | sort | while read -r f; do
         if [ -L "$f" ]; then echo "$f -> $(readlink "$f")"; elif [ -f "$f" ]; then echo "$(stat -c %a "$f" 2>/dev/null || stat -f %Lp "$f") $(shasum "$f")"; else echo "$f/"; fi
     done
     cat state/active.* state/enabled.* state/running state/owners
@@ -746,7 +789,7 @@ nothing_set_up() {
     [ ! -e "$PI" ] && [ ! -e "$FAKE_STATE/user.tanktemp" ] && [ "$(pi_link "$CASE/bin/tanktemp")" = MISSING ] &&
         [ "$(pi_link "$CASE/etc/tanktemp.service")" = MISSING ] &&
         [ "$(cat "$FAKE_STATE/enabled.tanktemp")" = not-found ] && [ ! -e "$CASE/etc/tanktemp/config.yaml" ] &&
-        [ ! -e "$SUDOERS_F" ]
+        [ ! -e "$SUDOERS_F" ] && [ ! -e "$JOURNALD_F" ]
 }
 # owner_is PATH USER:GROUP MODE: as the stubs recorded it, and its real mode.
 owner_is() { [ "$(env RSTUBS="$RSTUBS" FAKE_STATE="$FAKE_STATE" PATH="$RSTUBS:$PATH" stat -c '%U:%G %a' "$1")" = "$2 $3" ]; }
@@ -778,6 +821,14 @@ scoped_pi() {
     check "setup installs the scoped sudo rules" sudoers_ok
     : >"$FAKE_STATE/log"
 }
+# journald_ok: the drop-in is exactly what it should be, root:root 0644,
+# nothing left staged, and journald writing to the journal directory.
+journald_ok() {
+    expected_journald | cmp -s - "$JOURNALD_F" && owner_is "$JOURNALD_F" root:root 644 &&
+        [ ! -e "$FAKE_HOME/.tanktemp-journald.conf.incoming" ] && [ -n "$(ls -A "$JDIR" 2>/dev/null)" ]
+}
+# line_of PATTERN: the line number of the first entry in the log matching PATTERN.
+line_of() { grep -nE -- "$1" "$FAKE_STATE/log" | head -1 | cut -d: -f1; }
 templog_on() { [ "$(cat "$FAKE_STATE/active.templog")" = active ] && [ "$(cat "$FAKE_STATE/enabled.templog")" = enabled ]; }
 
 check() { # check NAME CONDITION...
@@ -1332,7 +1383,7 @@ case_50() {
 
 case_100() {
     no_w1
-    INPUT=$'y\nn\n' setup --
+    INPUT=$'y\ny\nn\n' setup --
     check "declining the config.txt edit stops setup (2)" rc_is 2
     check "config.txt is unchanged" cmp -s "$CASE/boot/config.txt" "$GDIR/config.txt.before"
     check "no backup is made" [ ! -e "$CASE/boot/config.txt.tanktemp-backup" ]
@@ -1341,7 +1392,7 @@ case_100() {
 
 case_101() {
     no_w1
-    INPUT=$'y\ny\nn\n' setup --
+    INPUT=$'y\ny\ny\nn\n' setup --
     check "declining the reboot stops setup (2)" rc_is 2
     check "the lines were added (agreed)" [ "$(w1_lines 17)" -eq 1 ]
     check "nothing reboots (declined reboot)" not logged REBOOT
@@ -1576,7 +1627,7 @@ case_51() {
 
 case_52() {
     bare
-    INPUT=$'y\ny\ny\nn\n' setup --
+    INPUT=$'y\ny\ny\ny\nn\n' setup --
     check "declining the config prompt stops there" rc_is 2
     check "after templog was stopped (it was agreed)" not templog_on
     check "and the tanktemp user was made (it was agreed)" [ -f "$FAKE_STATE/user.tanktemp" ]
@@ -1586,7 +1637,7 @@ case_52() {
 
 case_53() {
     bare
-    INPUT=$'y\ny\ny\ny\ny\n' setup --
+    INPUT=$'y\ny\ny\ny\ny\ny\n' setup --
     check "answering yes to each prompt sets up" rc_is 0
     check "templog was disabled" [ "$(cat "$FAKE_STATE/enabled.templog")" = disabled ]
 }
@@ -2027,6 +2078,9 @@ case_86() {
     check "setup on a bare Pi installs the scoped sudo rules" sudoers_ok
     check "checked with visudo first" logged "visudo -c -f $CASE/etc/sudoers.d/.tanktemp.incoming"
     check "before anything else changes" [ "$(grep -n 'visudo' "$FAKE_STATE/log" | cut -d: -f1)" -lt "$(grep -n 'disable --now templog' "$FAKE_STATE/log" | cut -d: -f1)" ]
+    check "setup on a bare Pi makes the journal persistent" journald_ok
+    check "after the sudo rules" [ "$(line_of visudo)" -lt "$(line_of 'restart systemd-journald')" ]
+    check "and before templog is stopped" [ "$(line_of 'restart systemd-journald')" -lt "$(line_of 'disable --now templog')" ]
     before=$(snapshot)
     setup -- --yes
     check "setup again leaves the sudo rules alone" says 'already set up: nothing to do'
@@ -2216,6 +2270,87 @@ case_98() {
     setup FAKE_SUDO_PW=1 -- --check
     check "setup --check without any sudo is refused" rc_is 2
     check "naming the command" says "needs a password for 'journalctl -u tanktemp -n 30 --no-pager -o cat'"
+}
+
+# ---------------------------------------------------------------- the journal
+
+case_117() {
+    fresh
+    rm -rf "$JOURNALD_F" "$JDIR"
+    before=$(snapshot)
+    setup -- --check
+    check "--check reports a journal kept only in memory" says "install $JOURNALD_F"
+    check "naming the settings" says 'Storage=persistent, SystemMaxUse=64M, MaxRetentionSec=1month'
+    check "and the restart" says 'restart systemd-journald'
+    check "and passes (journal)" rc_is 0
+    check "--check changes nothing (journal)" [ "$(snapshot)" = "$before" ]
+    check "and restarts no journald" [ "$(journald_restarts)" -eq 0 ]
+    setup --
+    check "installing it is asked first, and no is a no" rc_is 2
+    check "so there is still no drop-in" [ ! -e "$JOURNALD_F" ]
+    check "and journald was not restarted" [ "$(journald_restarts)" -eq 0 ]
+    setup -- --yes
+    check "--yes installs the drop-in and starts the journal on disk" journald_ok
+    check "the journal directory is made with the distro's owner and mode" logged "^systemd-tmpfiles --create --prefix $JDIR\$"
+    check "journald restarts once, to read it" [ "$(journald_restarts)" -eq 1 ]
+    check "then this boot's journal is flushed to disk" [ "$(line_of 'restart systemd-journald')" -lt "$(line_of 'journalctl --flush')" ]
+    check "tanktemp is not restarted for it" [ "$(restarts)" -eq 0 ]
+    check "says it is set up (journal)" says 'is set up'
+    before=$(snapshot)
+    setup -- --yes
+    check "then nothing to do (journal)" says 'already set up: nothing to do'
+    check "and changes nothing (journal)" [ "$(snapshot)" = "$before" ]
+    check "and restarts no journald again" [ "$(journald_restarts)" -eq 1 ]
+}
+
+case_118() {
+    fresh
+    printf '[Journal]\nStorage=volatile\n' >"$JOURNALD_F"
+    cp "$JOURNALD_F" "$GDIR/journald.before"
+    setup -- --check
+    check "a changed drop-in is reported" says "replace $JOURNALD_F"
+    check "with a diff: what it lacks" says '^ *\+Storage=persistent'
+    check "and what it should not have" says '^ *-Storage=volatile'
+    check "--check leaves it as it is" cmp -s "$JOURNALD_F" "$GDIR/journald.before"
+    setup --
+    check "replacing it is asked first (journal)" rc_is 2
+    check "so it stays as it was (journal)" cmp -s "$JOURNALD_F" "$GDIR/journald.before"
+    setup -- --yes
+    check "--yes replaces it" journald_ok
+    check "and restarts journald once" [ "$(journald_restarts)" -eq 1 ]
+}
+
+case_119() {
+    fresh
+    rm -rf "$JDIR"
+    setup -- --check
+    check "a drop-in journald has not picked up is reported" says "journald has not picked up $JOURNALD_F"
+    check "with the restart it needs" says 'restart systemd-journald'
+    setup -- --yes
+    check "--yes restarts journald onto it" journald_ok
+    check "without installing the drop-in again" not logged "install .*journald"
+    check "once (picked up)" [ "$(journald_restarts)" -eq 1 ]
+}
+
+case_120() {
+    fresh
+    rm -rf "$JOURNALD_F" "$JDIR"
+    setup FAKE_JOURNALD_FAIL=1 -- --yes
+    check "a journald that does not restart stops setup (3)" rc_is 3
+    check "and says to re-run (journal)" says 're-run'
+    setup -- --yes
+    check "a re-run carries on: journald restarted onto the drop-in" journald_ok
+}
+
+case_121() {
+    scoped_pi
+    rm -rf "$JOURNALD_F" "$JDIR"
+    before=$(snapshot)
+    setup FAKE_SUDO=scoped -- --yes
+    check "the journal needs full sudo with only the scoped rules" rc_is 2
+    check "naming it" says "need full sudo.*$JOURNALD_F"
+    check "before changing anything (scoped journal)" [ "$(snapshot)" = "$before" ]
+    check "journald not restarted (scoped)" [ "$(journald_restarts)" -eq 0 ]
 }
 
 case_99() {

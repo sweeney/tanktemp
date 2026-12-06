@@ -420,7 +420,7 @@ as it's given to `tools/guessreview/answers.json`, which is gitignored.
 
 ```sh
 ./setup-pi.sh --check user@host   # read-only: what a first install would do
-./setup-pi.sh user@host           # first install (full sudo): sudo rules, 1-Wire overlays from the config (+ reboot), config, unit, first build
+./setup-pi.sh user@host           # first install (full sudo): sudo rules, persistent journal, 1-Wire overlays from the config (+ reboot), config, unit, first build
 ./deploy.sh --check user@host     # read-only pre-flight
 ./deploy.sh user@host             # build, upload, switch, verify, roll back on failure
 ./deploy.sh --rollback user@host
@@ -465,6 +465,16 @@ declared, and at start tanktemp checks the buses loaded are the ones
 declared (`w1_bus_missing`, `w1_bus_undeclared`). The pins aren't a
 `setup-pi.sh` option any more (`--w1-gpios` is gone).
 
+**The journal is kept across reboots** (#17), so the logs that led up to a
+hang or a power-cycle are still there after it (`journalctl -b -1`).
+`setup-pi.sh` installs `/etc/systemd/journald.conf.d/tanktemp.conf`
+(`Storage=persistent`, capped at `SystemMaxUse=64M` and
+`MaxRetentionSec=1month` to spare the SD card), makes `/var/log/journal`,
+restarts journald and flushes the boot so far to disk. It needs full sudo,
+so a Pi set up before this needs one more `./setup-pi.sh` with full sudo;
+until then a config change with only the scoped rules is refused, naming
+the drop-in.
+
 The host can also go in `deploy/host` (gitignored). The config comes from
 `deploy/config.local.yaml` (gitignored; start from
 `deploy/config.example.yaml`). `./deploy_test.sh` tests the scripts against
@@ -493,7 +503,8 @@ its staged copy in the deploy user's home. Nothing else, and no blanket
 Both scripts check before changing anything: full sudo, or else every one of
 those rules. If neither, they refuse and name the command that wants a
 password. With only the rules, `setup-pi.sh` refuses any step other than a
-config change (a missing link, a new user, stopping templog), naming it,
+config change (a missing link, a new user, stopping templog, the journal
+drop-in), naming it,
 before doing any of it: run it once more with full sudo for those. A run with
 full sudo also puts the rules back as they should be if they have changed,
 showing the diff first.
