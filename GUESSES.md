@@ -130,3 +130,13 @@ The table below is the original record of each guess.
 | G26 | **Scoped sudo is detected with `sudo -n -l CMD` for each rule, plus one real run** of `sudo -n journalctl -u tanktemp -n 30 --no-pager -o cat`, a complaint from sudo itself (`sudo: …`) meaning the rules aren't in force. | `sudo -l` says a command is allowed even when the rule that allows it wants a password (say `%sudo ALL=(ALL) ALL`, if some other rule has `NOPASSWD`), so `-l` alone could pass and the deploy then stop at a password. Not yet tried against the real sudo on the Pi: run `./deploy.sh --check` there first. | `sudo_probe` in `deploy/lib.sh` |
 | G27 | **The sudoers rules name commands by the path `command -v` finds on Debian's `secure_path`**, escape `=` as `\=` (sudoers needs it in arguments), use `*` only for `--since`, the invocation ID and the build name, and go in through `/etc/sudoers.d/.tanktemp.incoming` (sudo ignores names with a dot), checked there with `visudo -c -f`, then `mv`'d into place. | It's the sudo behaviour I know of, but the fake sudo in `deploy_test.sh` only approximates it (its `*` also matches `/` in the command path, where sudo's doesn't). | `sudo_rules`, `sudoers_fragment` in `deploy/lib.sh`; the sudoers step in `setup-pi.sh` |
 | G28 | **With only the scoped rules, `setup-pi.sh` does a config change and the restart onto it, and nothing else**, even a step a rule would allow (a lone `daemon-reload`, starting a stopped service). A config the Pi has none of yet needs full sudo, as it may need `install -d`. | It's what was asked for, and keeps the scoped path small. | The `SUDO_MODE = scoped` check in `setup-pi.sh` |
+
+## A 1-Wire bus stuck after a Wi-Fi drop, issue #18 (2026-12-06)
+
+One bus failed two seconds after the Pi dropped off Wi-Fi and stayed down
+until a power-cycle. The journal was volatile, so the kernel log from the
+moment it failed is lost (#17).
+
+| # | Guess | Why | To change |
+|---|---|---|---|
+| G60 | **A supply transient latched up a DS18B20**, which then held DQ low until its power was removed. | The fault began 2 s after the BCM43430 radio dropped and reassociated, went `bus_low` (DQ held low), then `not_present` with ghost family-0 devices, and survived until the power was cut. Only one bus failed, and all its probes failed together. Unproven: a marginal connection on that bus's cable, or a stuck w1-gpio master, would also fit. | Watch for a repeat with the journal kept (#17). If it recurs without a power-cycle clearing it, look at the cable. If unbinding and rebinding the w1-gpio master clears it, it was the master, not a probe |
