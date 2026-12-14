@@ -65,5 +65,9 @@ jobs:
         run: ./deploy/capture_test.sh
       - name: probes tests
         run: ./deploy/probes_test.sh
+      - name: w1watch tests
+        run: ./deploy/w1watch_test.sh
+      - name: w1watch setup tests
+        run: ./deploy/w1watch-setup_test.sh
       - name: live view tests
         run: ./tools/live_test.sh

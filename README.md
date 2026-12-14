@@ -308,6 +308,33 @@ deploy/capture.sh --host user@host bus-low          # unplug one bus's pull-up f
 deploy/capture_test.sh                              # the script's tests
 ```
 
+### Watching for a fault (w1watch)
+
+A fault that only happens in normal use (issue #18: a bus that fails and
+stays down until a power-cycle) can't be reproduced on demand, so
+`deploy/w1watch.sh` runs on the Pi as the `w1watch` service and waits for
+it. Once a second it reads each bus's data pin with `pinctrl` (which doesn't
+take the pin from the kernel), every 5 s each bus's device list, and it
+follows the kernel log for 1-Wire and under-voltage messages. A pin held low
+for 3 s, a bus losing probes or growing ghost devices, or such a kernel
+message is an event, and saves a snapshot to `/var/lib/w1watch/snap-*`: the
+1-Wire tree in the layout of `internal/onewire/testdata/sysfs` (so it can
+become a fixture), pin samples, the supply, the kernel and tanktemp logs,
+`/healthz`, and the Wi-Fi state. Events also go to the journal, and an
+hourly `ok:` line shows it was running. It's read-only on the hardware and
+uses about 3 % of a Pi Zero's CPU.
+
+```sh
+deploy/w1watch-setup.sh --check     # what it would change; no sudo
+deploy/w1watch-setup.sh             # install or update it (sudo asks for your password)
+deploy/w1watch-setup.sh --remove    # stop it and remove its files; its data stays
+deploy/w1watch_test.sh deploy/w1watch-setup_test.sh   # the tests (run each)
+```
+
+On the Pi, `w1watch --snapshot <word>` saves one by hand: take one during a
+fault before trying anything to clear it. `w1watch --check` shows what it can
+see.
+
 ### Hardware check
 
 A read-only test against the real sensors (build tag `hardware`, never run in
