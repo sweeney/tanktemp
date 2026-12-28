@@ -69,5 +69,7 @@ jobs:
         run: ./deploy/w1watch_test.sh
       - name: w1watch setup tests
         run: ./deploy/w1watch-setup_test.sh
+      - name: w1rebind tests
+        run: ./deploy/w1rebind_test.sh
       - name: live view tests
         run: ./tools/live_test.sh
