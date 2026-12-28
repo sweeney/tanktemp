@@ -321,8 +321,9 @@ message is an event, and saves a snapshot to `/var/lib/w1watch/snap-*`: the
 1-Wire tree in the layout of `internal/onewire/testdata/sysfs` (so it can
 become a fixture), pin samples, the supply, the kernel and tanktemp logs,
 `/healthz`, and the Wi-Fi state. Events also go to the journal, and an
-hourly `ok:` line shows it was running. It's read-only on the hardware and
-uses about 3 % of a Pi Zero's CPU.
+hourly `ok:` line shows it was running and whether the kernel log is still
+followed (if the follower stops, that's an event too, and it's retried). It's
+read-only on the hardware and uses about 1–3 % of a Pi Zero's CPU.
 
 ```sh
 deploy/w1watch-setup.sh --check     # what it would change; no sudo

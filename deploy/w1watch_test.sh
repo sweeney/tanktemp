@@ -34,6 +34,11 @@ cat >"$STUBS/journalctl" <<'EOF'
 #!/usr/bin/env bash
 echo "journalctl $*" >>"$FAKE_STATE/log"
 if [[ " $* " == *" -f "* ]]; then
+    n=$(( $(cat "$FAKE_STATE/follow-calls" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$FAKE_STATE/follow-calls"
+    # FAKE_FOLLOW_FAIL: "always", or "once" (only the first follower fails).
+    if [ "${FAKE_FOLLOW_FAIL:-}" = always ] || { [ "${FAKE_FOLLOW_FAIL:-}" = once ] && [ "$n" -eq 1 ]; }; then
+        echo "No journal files were opened due to insufficient permissions." >&2; exit 1
+    fi
     sleep "${FAKE_KERNEL_DELAY:-0.3}"
     [ -z "${FAKE_KERNEL:-}" ] || cat "$FAKE_KERNEL"
     echo $$ >"$FAKE_STATE/follower.pid"
@@ -75,7 +80,7 @@ fresh() {
     export W1WATCH_SAMPLE_S=0 W1WATCH_LOW_SAMPLES=4 W1WATCH_POLL_EVERY=1 W1WATCH_HEARTBEAT_EVERY=100000
     export W1WATCH_COOLDOWN_S=600 W1WATCH_KEEP=50 W1WATCH_SNAP_PIN_SAMPLES=3 W1WATCH_SNAP_PIN_GAP_S=0
     export W1WATCH_KERNEL_WAIT_S=0 W1WATCH_MAX_SAMPLES=20
-    unset FAKE_PINCTRL_FAIL FAKE_KERNEL FAKE_KERNEL_DELAY FAKE_JOURNAL_FAIL || true
+    unset FAKE_PINCTRL_FAIL FAKE_KERNEL FAKE_KERNEL_DELAY FAKE_JOURNAL_FAIL FAKE_FOLLOW_FAIL || true
 }
 pins() { printf '%s\n' "$@" >"$FAKE_PINS"; }
 at() { echo "$2" >"$FAKE_STATE/at-$1"; } # at CALL SHELL-COMMAND
@@ -194,7 +199,7 @@ export W1WATCH_HEARTBEAT_EVERY=10
 run
 check "blip: not an event" not logged 'held low'
 check "blip: no snapshot" [ "$(nsnaps)" -eq 0 ]
-check "heartbeat: says it's alive" logged 'ok: GPIO4 hi, GPIO17 hi; w1_bus_master1 5 probes, w1_bus_master2 5 probes; short lows GPIO4 1, GPIO17 0; under-voltage alarm 0'
+check "heartbeat: says it's alive" logged 'ok: GPIO4 hi, GPIO17 hi; w1_bus_master1 5 probes, w1_bus_master2 5 probes; short lows GPIO4 1, GPIO17 0; under-voltage alarm 0; kernel log followed'
 check "heartbeat: every 10 samples" [ "$(grep -c ' ok: ' "$W1WATCH_DIR/events.log")" -eq 2 ]
 
 # A bus loses its probes and grows ghosts: an event and a snapshot; then
@@ -229,6 +234,35 @@ check "kernel: not Wi-Fi noise" not logged 'wireless extensions'
 check "kernel: one snapshot (cooldown)" [ "$(nsnaps)" -eq 1 ]
 check "kernel: snapshot" snap_named '-kernel$'
 check "kernel: follower gone" not kill -0 "$(cat "$FAKE_STATE/follower.pid")" 2>/dev/null
+
+# The kernel follower stops (say, the journal can't be read): said once, with
+# journalctl's reason; it's retried, the heartbeat says the kernel log isn't
+# followed, and the pins and buses are still watched.
+fresh
+export FAKE_FOLLOW_FAIL=always W1WATCH_SAMPLE_S=0.05 W1WATCH_MAX_SAMPLES=30 W1WATCH_HEARTBEAT_EVERY=10
+export W1WATCH_FOLLOW_RETRY_S=0 W1WATCH_FOLLOW_OK_S=0.3
+pins "4=hi 17=hi" "4=hi 17=hi" "4=hi 17=lo" "4=hi 17=lo" "4=hi 17=lo" "4=hi 17=lo" "4=hi 17=hi"
+run
+check "follower dies: still runs" rc_is 0
+check "follower dies: said" logged 'kernel follower stopped \(exit 1\): No journal files were opened due to insufficient permissions\.; kernel messages are not being watched'
+check "follower dies: said once" [ "$(grep -c 'kernel follower stopped' "$W1WATCH_DIR/events.log")" -eq 1 ]
+check "follower dies: retried" [ "$(cat "$FAKE_STATE/follow-calls")" -ge 3 ]
+check "follower dies: never back" not logged 'kernel follower running again'
+check "follower dies: heartbeat says so" logged 'ok: .*; kernel log NOT followed$'
+check "follower dies: pins still watched" logged 'GPIO17 held low'
+
+# It stops once, then a retry holds: back, said, and kernel lines caught.
+fresh
+printf '%s\n' "2026-12-13T19:30:19.234567+00:00 pi kernel: w1_master_driver w1_bus_master1: w1_search: max_slave_count 64 reached, will continue next search." >"$FAKE_STATE/kernel"
+export FAKE_FOLLOW_FAIL=once FAKE_KERNEL="$FAKE_STATE/kernel" FAKE_KERNEL_DELAY=0.1 W1WATCH_SAMPLE_S=0.05 W1WATCH_MAX_SAMPLES=40
+export W1WATCH_FOLLOW_RETRY_S=0 W1WATCH_FOLLOW_OK_S=0.3 W1WATCH_HEARTBEAT_EVERY=39
+run
+check "follower back: stopped once" [ "$(grep -c 'kernel follower stopped' "$W1WATCH_DIR/events.log")" -eq 1 ]
+check "follower back: said" logged 'kernel follower running again \(stopped since [0-9T:.-]+Z\)'
+check "follower back: kernel lines caught" logged 'kernel: .*max_slave_count 64 reached'
+check "follower back: heartbeat" logged 'ok: .*; kernel log followed$'
+check "follower back: started twice" [ "$(cat "$FAKE_STATE/follow-calls")" -eq 2 ]
+check "follower back: the new one gone at exit" not kill -0 "$(cat "$FAKE_STATE/follower.pid")" 2>/dev/null
 
 # Cooldown 0: each trigger gets its own snapshot.
 fresh

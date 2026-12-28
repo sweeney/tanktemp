@@ -20,7 +20,10 @@
 #     and the kernel log has the exact second.)
 #   - each bus master's list of devices, every W1WATCH_POLL_EVERY samples.
 #     A probe leaving, or a ghost (non-28-) device appearing, is an event.
-#   - the kernel log, for 1-Wire and under-voltage messages.
+#   - the kernel log, for 1-Wire and under-voltage messages. If the follower
+#     (journalctl -f) stops, that's an event with journalctl's reason; it's
+#     retried every W1WATCH_FOLLOW_RETRY_S, and "running again" is logged
+#     once a retry has held for W1WATCH_FOLLOW_OK_S.
 # Each event goes to stdout (the journal) and W1WATCH_DIR/events.log. A held
 # pin, a bus losing probes or a kernel message also saves a snapshot,
 # snap-<time>-<reason>/: the 1-Wire tree in the layout of
@@ -28,7 +31,7 @@
 # tanktemp logs, /healthz, and the system and Wi-Fi state. At most one
 # snapshot per reason every W1WATCH_COOLDOWN_S; the newest W1WATCH_KEEP are
 # kept. A heartbeat line every W1WATCH_HEARTBEAT_EVERY samples shows it was
-# running.
+# running, and whether the kernel log is followed.
 #
 # Settings (environment; the defaults are for the Pi):
 #   W1WATCH_DIR=/var/lib/w1watch  W1WATCH_W1=/sys/bus/w1/devices
@@ -38,6 +41,7 @@
 #   W1WATCH_COOLDOWN_S=600        W1WATCH_KEEP=50
 #   W1WATCH_SNAP_PIN_SAMPLES=20   W1WATCH_SNAP_PIN_GAP_S=0.1
 #   W1WATCH_KERNEL_WAIT_S=2 (let the kernel's lines land before a snapshot)
+#   W1WATCH_FOLLOW_RETRY_S=60     W1WATCH_FOLLOW_OK_S=30
 #   W1WATCH_HEALTHZ=http://127.0.0.1/healthz
 #   W1WATCH_MAX_SAMPLES=0 (tests: stop after this many; 0 = never)
 set -euo pipefail
@@ -55,6 +59,8 @@ KEEP="${W1WATCH_KEEP:-50}"
 SNAP_PIN_SAMPLES="${W1WATCH_SNAP_PIN_SAMPLES:-20}"
 SNAP_PIN_GAP_S="${W1WATCH_SNAP_PIN_GAP_S:-0.1}"
 KERNEL_WAIT_S="${W1WATCH_KERNEL_WAIT_S:-2}"
+FOLLOW_RETRY_S="${W1WATCH_FOLLOW_RETRY_S:-60}"
+FOLLOW_OK_S="${W1WATCH_FOLLOW_OK_S:-30}"
 HEALTHZ="${W1WATCH_HEALTHZ:-http://127.0.0.1/healthz}"
 MAX_SAMPLES="${W1WATCH_MAX_SAMPLES:-0}"
 # Kernel lines worth an event: the 1-Wire core and drivers, and the supply.
@@ -208,17 +214,41 @@ case "$MODE" in
 esac
 
 [ -w "$DIR" ] || { echo "w1watch.sh: can't write to $DIR" >&2; exit 1; }
-TRIGGER="$DIR/.kernel-trigger"
+TRIGGER="$DIR/.kernel-trigger" FOLLOW_ERR="$DIR/.kernel-follower-err"
 rm -f "$TRIGGER"
 
 # The kernel follower, in the background: each matching line is an event
-# and asks the main loop for a snapshot.
-(
-    journalctl -k -f -n 0 -o short-iso-precise --no-pager 2>&1 | while IFS= read -r l; do
-        if [[ "$l" =~ $KPAT ]]; then event "kernel: ${l#* }"; echo "$l" >"$TRIGGER"; fi
-    done
-) &
-FOLLOWER=$!
+# and asks the main loop for a snapshot. journalctl's complaints go to
+# FOLLOW_ERR, for the event if it stops.
+start_follower() {
+    (
+        journalctl -k -f -n 0 -o short-iso-precise --no-pager 2>"$FOLLOW_ERR" | while IFS= read -r l; do
+            if [[ "$l" =~ $KPAT ]]; then event "kernel: ${l#* }"; echo "$l" >"$TRIGGER"; fi
+        done
+    ) &
+    FOLLOWER=$! FOLLOWER_AT=$SECONDS
+}
+# FOLLOW_DOWN: when the follower was found stopped ("" while it's running).
+check_follower() {
+    local rc=0 why
+    if kill -0 "$FOLLOWER" 2>/dev/null; then
+        if [ -n "$FOLLOW_DOWN" ] && [ "$(awk -v a="$SECONDS" -v b="$FOLLOWER_AT" -v k="$FOLLOW_OK_S" 'BEGIN { print (a - b >= k) }')" -eq 1 ]; then
+            event "kernel follower running again (stopped since $FOLLOW_DOWN)"
+            FOLLOW_DOWN=""
+        fi
+        return 0
+    fi
+    wait "$FOLLOWER" 2>/dev/null || rc=$?
+    if [ -z "$FOLLOW_DOWN" ]; then
+        FOLLOW_DOWN=$(now)
+        why=$(grep . "$FOLLOW_ERR" 2>/dev/null | tail -n 1 || true)
+        event "kernel follower stopped (exit $rc)${why:+: $why}; kernel messages are not being watched"
+    fi
+    if [ "$((SECONDS - FOLLOWER_AT))" -ge "$FOLLOW_RETRY_S" ]; then start_follower; fi
+}
+followed() { if [ -z "$FOLLOW_DOWN" ]; then echo "kernel log followed"; else echo "kernel log NOT followed"; fi; }
+FOLLOW_DOWN=""
+start_follower
 stop() { pkill -P "$FOLLOWER" 2>/dev/null || true; kill "$FOLLOWER" 2>/dev/null || true; wait "$FOLLOWER" 2>/dev/null || true; }
 trap stop EXIT
 trap 'exit 0' TERM INT
@@ -283,6 +313,8 @@ while :; do
         done
     fi
 
+    [ $((n % POLL_EVERY)) -ne 0 ] || check_follower
+
     if [ -f "$TRIGGER" ]; then
         rm -f "$TRIGGER"
         snooze "$KERNEL_WAIT_S"
@@ -292,7 +324,7 @@ while :; do
     if [ $((n % HEARTBEAT_EVERY)) -eq 0 ]; then
         shorts=""
         for p in "${PINS[@]}"; do shorts+="${shorts:+, }GPIO$p ${SHORT[$p]}"; done
-        event "ok: $(pins_text "$LAST_PINS"); $(buses_summary); short lows $shorts; under-voltage alarm $(volt_alarm)"
+        event "ok: $(pins_text "$LAST_PINS"); $(buses_summary); short lows $shorts; under-voltage alarm $(volt_alarm); $(followed)"
     fi
 
     [ "$MAX_SAMPLES" -eq 0 ] || [ "$n" -lt "$MAX_SAMPLES" ] || break
