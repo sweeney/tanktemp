@@ -1,0 +1,28 @@
+# The 1-Wire fault watcher (issue #18): deploy/w1watch.sh, installed by
+# deploy/w1watch-setup.sh. Read-only on the hardware; it writes only its
+# state directory, /var/lib/w1watch (events.log and snap-* snapshots), and
+# its events also go to the journal.
+[Unit]
+Description=Watch the 1-Wire buses for faults and save snapshots
+After=systemd-journald.service local-fs.target
+
+[Service]
+Type=simple
+User=w1watch
+Group=w1watch
+# gpio: pinctrl reads /dev/gpiomem. adm and systemd-journal: the kernel and
+# tanktemp logs. video: vcgencmd, where the Pi allows it.
+SupplementaryGroups=gpio adm systemd-journal video
+ExecStart=/usr/local/bin/w1watch
+StateDirectory=w1watch
+StateDirectoryMode=0755
+Restart=always
+RestartSec=30
+Nice=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

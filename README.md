@@ -308,6 +308,55 @@ deploy/capture.sh --host user@host bus-low          # unplug one bus's pull-up f
 deploy/capture_test.sh                              # the script's tests
 ```
 
+### Watching for a fault (w1watch)
+
+A fault that only happens in normal use (issue #18: a bus that fails and
+stays down until a power-cycle) can't be reproduced on demand, so
+`deploy/w1watch.sh` runs on the Pi as the `w1watch` service and waits for
+it. Once a second it reads each bus's data pin with `pinctrl` (which doesn't
+take the pin from the kernel), every 5 s each bus's device list, and it
+follows the kernel log for 1-Wire and under-voltage messages. A pin held low
+for 3 s, a bus losing probes or growing ghost devices, or such a kernel
+message is an event, and saves a snapshot to `/var/lib/w1watch/snap-*`: the
+1-Wire tree in the layout of `internal/onewire/testdata/sysfs` (so it can
+become a fixture), pin samples, the supply, the kernel and tanktemp logs,
+`/healthz`, and the Wi-Fi state. Events also go to the journal, and an
+hourly `ok:` line shows it was running and whether the kernel log is still
+followed (if the follower stops, that's an event too, and it's retried). It's
+read-only on the hardware and uses about 1–3 % of a Pi Zero's CPU.
+
+```sh
+deploy/w1watch-setup.sh --check     # what it would change; no sudo
+deploy/w1watch-setup.sh             # install or update it (sudo asks for your password)
+deploy/w1watch-setup.sh --remove    # stop it and remove its files; its data stays
+deploy/w1watch_test.sh deploy/w1watch-setup_test.sh   # the tests (run each)
+```
+
+On the Pi, `w1watch --snapshot <word>` saves one by hand: take one during a
+fault before trying anything to clear it. `w1watch --check` shows what it can
+see.
+
+### When a bus is stuck: rebind before the power-cycle
+
+A power-cycle clears a stuck bus, and then the one question only the live
+fault can answer is gone: is it the Pi's bus master or something on the wire?
+`deploy/w1rebind.sh` asks it. It unbinds and rebinds the `w1-gpio` driver,
+one bus at a time, which restarts the kernel's bus master but leaves the
+probes powered, and reads each bare pin while its driver is off. It takes a
+w1watch snapshot before and after, reads every probe once, restarts w1watch
+(the masters come back under new numbers; tanktemp finds them on its own),
+and gives a verdict: the probes came back, so the Pi's side was stuck (no
+power-cycle needed); or they didn't, so a probe or the cable is holding the
+bus (power-cycle now, exit 3).
+
+```sh
+deploy/w1rebind.sh --check      # the buses and pins, and what it would do; no sudo
+deploy/w1rebind.sh              # do it (asks first; sudo asks for your password)
+deploy/w1rebind.sh --pin 4      # only the bus on GPIO4
+deploy/w1rebind.sh --force      # rebind a healthy bus too: a rehearsal
+deploy/w1rebind_test.sh         # the tests
+```
+
 ### Hardware check
 
 A read-only test against the real sensors (build tag `hardware`, never run in
